@@ -1,18 +1,10 @@
-# databricks-lakehouse-lab
+# Equities lakehouse on Databricks
 
 [![CI](https://github.com/narasimhamungi/databricks-lakehouse-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/narasimhamungi/databricks-lakehouse-lab/actions/workflows/ci.yml)
 
-The bronze/silver/gold equities pipeline from
-[marketdata-lakehouse](https://github.com/narasimhamungi/marketdata-lakehouse), rebuilt on
-PySpark, Delta Lake, Databricks Workflows and Unity Catalog. It loads a verified market-data
-snapshot in daily drops with Auto Loader, keeps every load idempotent with Delta `MERGE`, builds an
-SCD-2 security dimension, applies one set of quality rules in both a job and a declarative
-pipeline, and checks its reconciliation against the original pipeline's report.
+The bronze/silver/gold equities pipeline from [marketdata-lakehouse](https://github.com/narasimhamungi/marketdata-lakehouse), rebuilt on PySpark, Delta Lake, Databricks Workflows and Unity Catalog. It loads a verified market-data snapshot in daily drops with Auto Loader, keeps every load idempotent with Delta `MERGE`, builds an SCD-2 security dimension, applies one set of quality rules in both a job and a declarative pipeline, and checks its reconciliation against the original pipeline's report.
 
-**On Databricks serverless, over 778,341 real price rows, the port reproduces the original
-pipeline's cross-vendor reconciliation exactly (63,575 compared, 1,262 flagged, 635,830
-yfinance-only, 15,361 Tiingo-only), and every table-level count matches a local Spark run of the
-same code.**
+**On Databricks serverless, over 778,341 real price rows, the port reproduces the original pipeline's cross-vendor reconciliation exactly (63,575 compared, 1,262 flagged, 635,830 yfinance-only, 15,361 Tiingo-only), and every table-level count matches a local Spark run of the same code.**
 
 | | |
 |---|---|
@@ -21,42 +13,7 @@ same code.**
 | Tests | 102 (91 on plain Spark, 11 on Delta Lake); CI green on every push |
 | Evidence | [`outputs/databricks/`](outputs/databricks/) (run reports, Delta and pipeline evidence, retry record) and [`docs/screenshots/`](docs/screenshots/) |
 
-## Problem
-
-marketdata-lakehouse proved a data design locally: five sources, a quality suite, cross-vendor
-price reconciliation and a star schema in Postgres, rebuilt from scratch on every run. On a
-lakehouse platform the same design has to survive three things the local version never faced:
-data that arrives incrementally, loads that must be safe to re-run, and governance that lives in the
-catalog rather than in a README.
-
-## What was built
-
-```mermaid
-flowchart LR
-    subgraph local["Local machine"]
-        MDL["marketdata-lakehouse<br/>bronze parquet"] --> EXP["export_snapshot.py<br/>landing contract, 3 price drops,<br/>later constituents drop,<br/>manifest (rows, sha256)"]
-    end
-    EXP -->|"upload one drop at a time"| VOL["UC volume<br/>landing/&lt;source&gt;/drop_date=…"]
-    subgraph job["Workflow: lakehouse-daily (Asset Bundle, serverless)"]
-        V["verify_manifest"] --> B["bronze<br/>Auto Loader, available-now"] --> S["silver<br/>type, dedupe, quality, MERGE"] --> G["gold<br/>dim_date, dim_security SCD-2,<br/>facts, consensus, MERGE"] --> D["docs_and_tags"] --> R["dq_report<br/>gates + parity"]
-    end
-    VOL --> V
-    S -.->|"failing rows"| Q[("ops.dq_quarantine")]
-    R -.->|"failure"| E["e-mail"]
-    B -.-> P["Lakeflow declarative pipeline<br/>same rules as expectations"]
-```
-
-| Layer | Tables | What happens |
-|---|---|---|
-| Bronze | `yfinance_prices`, `tiingo_prices`, `constituents`, `openfigi_mapping`, `fred_series` | Append-only via Auto Loader. Every row carries `_source_file`, `_file_modified_at`, `_drop_date`, `_ingested_at`; the checkpoint reads each file once. |
-| Silver | `prices_yfinance`, `prices_tiingo`, `constituents`, `figi_map`, `macro_rate` | Typed, deduplicated (latest drop wins), quality-checked. `MERGE` updates a row only when a value changed and never lets an older drop overwrite a newer one. |
-| Gold | `dim_date`, `dim_security`, `fact_price_daily`, `fact_price_daily_consensus`, `fact_macro_rate` | The Postgres star schema on Delta. `dim_security` is SCD-2 via a staged-updates `MERGE`; facts key to the dimension version in effect on their date. |
-| Ops | `dq_quarantine`, `dq_results`, `task_metrics`, `reconciliation_runs` | What each run read, wrote, rejected and decided. |
-
-**Data and tools.** S&P 500 daily prices to 2026-09-09 from yfinance (370 tickers) and Tiingo (42-ticker
-sample), constituents, OpenFIGI mapping and four FRED series, exported from marketdata-lakehouse.
-PySpark 4, Delta Lake, Databricks Workflows, Auto Loader, Unity Catalog, Lakeflow Declarative
-Pipelines, Databricks Asset Bundles and CLI, pytest and GitHub Actions.
+[![One-page overview](docs/overview.png)](docs/overview.pdf)
 
 ## Results on Databricks
 
@@ -94,6 +51,54 @@ then the job ran again with nothing new. Output of `scripts/render_results.py` o
   performance claim.
 
 ![Run graph](docs/screenshots/run_graph.png)
+
+## Findings from running it
+
+1. **`max_retries: 0` is not at-most-once on serverless.** Serverless auto-optimization retried the
+   failed manifest check anyway: every failed run made 2 attempts. Setting
+   `disable_auto_optimization: true` on the gate tasks made it 1
+   ([`run_attempts.json`](outputs/databricks/run_attempts.json)). A pipeline task showed the same
+   pattern: six pipeline updates inside one 12-minute job run with no retries configured.
+2. **Destroying a declarative pipeline does not free its tables.** After `bundle destroy`, the
+   pipeline's materialized views stayed, still "managed by" the deleted pipeline, and every new
+   pipeline failed on them. A published event-log table outlived it the same way. The fix: new view
+   names, the pipeline kept deployed, and expectation counts read with `event_log(TABLE(<view>))`.
+3. **Databricks casts on append.** Schema enforcement rejects structural mismatches, not every type
+   mismatch: a numeric string goes into a `DOUBLE` column.
+4. **Some maintenance is not yours.** Predictive optimization compacted silver on its own; the commit
+   history (job name per commit) is the way to tell which compactions a pipeline caused.
+5. **"Changed no rows" is not "wrote nothing".** A re-run commits Delta versions (a no-op `MERGE`,
+   re-applied comments) and logs itself in the ops tables, including the HUBB warning again, because a
+   re-run without a drop date re-checks all of bronze.
+
+## What is in it
+
+```mermaid
+flowchart LR
+    subgraph local["Local machine"]
+        MDL["marketdata-lakehouse<br/>bronze parquet"] --> EXP["export_snapshot.py<br/>landing contract, 3 price drops,<br/>later constituents drop,<br/>manifest (rows, sha256)"]
+    end
+    EXP -->|"upload one drop at a time"| VOL["UC volume<br/>landing/&lt;source&gt;/drop_date=…"]
+    subgraph job["Workflow: lakehouse-daily (Asset Bundle, serverless)"]
+        V["verify_manifest"] --> B["bronze<br/>Auto Loader, available-now"] --> S["silver<br/>type, dedupe, quality, MERGE"] --> G["gold<br/>dim_date, dim_security SCD-2,<br/>facts, consensus, MERGE"] --> D["docs_and_tags"] --> R["dq_report<br/>gates + parity"]
+    end
+    VOL --> V
+    S -.->|"failing rows"| Q[("ops.dq_quarantine")]
+    R -.->|"failure"| E["e-mail"]
+    B -.-> P["Lakeflow declarative pipeline<br/>same rules as expectations"]
+```
+
+| Layer | Tables | What happens |
+|---|---|---|
+| Bronze | `yfinance_prices`, `tiingo_prices`, `constituents`, `openfigi_mapping`, `fred_series` | Append-only via Auto Loader. Every row carries `_source_file`, `_file_modified_at`, `_drop_date`, `_ingested_at`; the checkpoint reads each file once. |
+| Silver | `prices_yfinance`, `prices_tiingo`, `constituents`, `figi_map`, `macro_rate` | Typed, deduplicated (latest drop wins), quality-checked. `MERGE` updates a row only when a value changed and never lets an older drop overwrite a newer one. |
+| Gold | `dim_date`, `dim_security`, `fact_price_daily`, `fact_price_daily_consensus`, `fact_macro_rate` | The Postgres star schema on Delta. `dim_security` is SCD-2 via a staged-updates `MERGE`; facts key to the dimension version in effect on their date. |
+| Ops | `dq_quarantine`, `dq_results`, `task_metrics`, `reconciliation_runs` | What each run read, wrote, rejected and decided. |
+
+**Data and tools.** S&P 500 daily prices to 2026-09-09 from yfinance (370 tickers) and Tiingo (42-ticker
+sample), constituents, OpenFIGI mapping and four FRED series, exported from marketdata-lakehouse.
+PySpark 4, Delta Lake, Databricks Workflows, Auto Loader, Unity Catalog, Lakeflow Declarative
+Pipelines, Databricks Asset Bundles and CLI, pytest and GitHub Actions.
 
 ## Platform evidence
 
@@ -147,26 +152,7 @@ finds exactly one violation, on the rule and count the job path quarantined
 | yfinance | 699,775 | 13 | 1 (`low_le_open`; the job path's one warning is HUBB 2021-05-05) | 0 |
 | Tiingo | 78,978 | 13 | 0 | 0 |
 
-## Findings from running it
-
-1. **`max_retries: 0` is not at-most-once on serverless.** Serverless auto-optimization retried the
-   failed manifest check anyway: every failed run made 2 attempts. Setting
-   `disable_auto_optimization: true` on the gate tasks made it 1
-   ([`run_attempts.json`](outputs/databricks/run_attempts.json)). A pipeline task showed the same
-   pattern: six pipeline updates inside one 12-minute job run with no retries configured.
-2. **Destroying a declarative pipeline does not free its tables.** After `bundle destroy`, the
-   pipeline's materialized views stayed, still "managed by" the deleted pipeline, and every new
-   pipeline failed on them. A published event-log table outlived it the same way. The fix: new view
-   names, the pipeline kept deployed, and expectation counts read with `event_log(TABLE(<view>))`.
-3. **Databricks casts on append.** Schema enforcement rejects structural mismatches, not every type
-   mismatch: a numeric string goes into a `DOUBLE` column.
-4. **Some maintenance is not yours.** Predictive optimization compacted silver on its own; the commit
-   history (job name per commit) is the way to tell which compactions a pipeline caused.
-5. **"Changed no rows" is not "wrote nothing".** A re-run commits Delta versions (a no-op `MERGE`,
-   re-applied comments) and logs itself in the ops tables, including the HUBB warning again, because a
-   re-run without a drop date re-checks all of bronze.
-
-## Methodology
+## How it works
 
 **Ported as-is from the original:** 0.5% symmetric `adj_close` tolerance against the mean of the two
 vendors; yfinance as primary source (wider coverage); `is_trading_day` derived from the data; SCD-2 on
@@ -198,15 +184,6 @@ on nulls and non-positive prices.
 **Not ported:** `fact_corporate_action`, the Airflow DAG (replaced by the Workflow) and live API
 ingestion (Free Edition restricts outbound traffic, so data arrives as an exported snapshot).
 
-## What this demonstrates
-
-A pandas/Postgres batch design carried onto a lakehouse without losing correctness: incremental
-Auto Loader ingestion, idempotent Delta `MERGE` at every layer, SCD-2 with point-in-time keys,
-Unity Catalog governance, a Workflow deployed as code, and data quality enforced the same way in two
-engines, all proven against an independent reference and a local run rather than asserted. The
-findings section is the operational part: each one came from a run that did not behave as configured,
-was traced to its cause and fixed.
-
 ## Tests and CI
 
 102 tests. 91 run on plain Spark: export and landing contract, manifests, the file stream reading each
@@ -226,11 +203,12 @@ pytest
 ruff check . && ruff format --check .
 ```
 
-## Reproduce
+## Run it
 
 [docs/RUNBOOK.md](docs/RUNBOOK.md) goes from a fresh Free Edition workspace to every number above:
 probe, export, local reproduction (Docker only), `databricks bundle deploy`, setup, drop-by-drop loads,
 the deliberate failure, Delta evidence, the declarative pipeline, and rendering the results.
+`python scripts/build_overview.py` rebuilds the one-page overview in `docs/` from the run reports.
 
 ## Limitations
 
