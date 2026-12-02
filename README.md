@@ -1,6 +1,6 @@
 # Equities lakehouse on Databricks
 
-[![CI](https://github.com/narasimhamungi/databricks-lakehouse-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/narasimhamungi/databricks-lakehouse-lab/actions/workflows/ci.yml)
+[![CI](https://github.com/narasimhamungi/databricks-lakehouse/actions/workflows/ci.yml/badge.svg)](https://github.com/narasimhamungi/databricks-lakehouse/actions/workflows/ci.yml)
 
 The bronze/silver/gold equities pipeline from [marketdata-lakehouse](https://github.com/narasimhamungi/marketdata-lakehouse), rebuilt on PySpark, Delta Lake, Databricks Workflows and Unity Catalog. It loads a verified market-data snapshot in daily drops with Auto Loader, keeps every load idempotent with Delta `MERGE`, builds an SCD-2 security dimension, applies one set of quality rules in both a job and a declarative pipeline, and checks its reconciliation against the original pipeline's report.
 
